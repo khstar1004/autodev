@@ -49,6 +49,8 @@ const PROFILES = [
       '\\?\\s*for shortcuts',
       '│\\s*>\\s',
       '^\\s*>\\s*$',
+      // 2.1.x drops the composer border and draws a bare `❯` instead.
+      '^\\s*❯\\s*$',
     ],
     limit: [
       'usage limit reached',

@@ -105,22 +105,49 @@ function parseResumeAt(text, now) {
  * @param {number} opts.quietMs    silence required before trusting "idle"
  * @param {object} opts.profile    resolved agent profile
  * @param {boolean} opts.sawOutput whether the session has ever produced output
+ * @param {boolean} [opts.ignoreLimit] the limit currently on screen has already
+ *                                 been waited out; classify the rest normally
  * @returns {{state: string, reason: string}}
  */
-function classify({ screen, silentMs, quietMs, profile, sawOutput }) {
+function classify({ screen, silentMs, quietMs, profile, sawOutput, ignoreLimit = false }) {
   const p = typeof profile === 'string' ? getProfile(profile) : profile;
   const busy = compile(p.busy);
   const question = compile(p.question);
   const idle = compile(p.idle);
   const limit = compile(p.limit);
 
-  if (anyMatch(limit, screen)) return { state: STATE.LIMITED, reason: 'usage limit on screen' };
+  // A limit message is an event, but it is read off a transcript, where it
+  // stays long after the limit is over — and nothing scrolls it away, because
+  // the session is parked and its user is asleep.
+  //
+  // Believed unconditionally it is doubly fatal. The state pins at `limited`,
+  // so the run can never inject again; and the moment the wait expires the
+  // same sentence re-parks the session, re-parsing "resets at 5pm" at 5pm into
+  // a time that has just passed — which rolls to 5pm *tomorrow*. Measured: a
+  // limit at 3pm cost the whole night, 250ms after the wait it was meant to
+  // serve. The caller says when a wait has been served; see `Session.tick`.
+  if (!ignoreLimit && anyMatch(limit, screen)) {
+    return { state: STATE.LIMITED, reason: 'usage limit on screen' };
+  }
 
   // Busy wins over everything below: agents often keep the composer box
   // painted while streaming, so an idle pattern can match mid-response.
   if (anyMatch(busy, screen)) return { state: STATE.BUSY, reason: 'busy marker on screen' };
 
-  if (anyMatch(question, screen)) return { state: STATE.QUESTION, reason: 'modal prompt on screen' };
+  // A modal claim is only believed when the composer is gone.
+  //
+  // Text patterns cannot be trusted on their own here: agents quote logs,
+  // print file contents and describe their own tooling, so any phrase a
+  // dialog uses will eventually show up in ordinary transcript text. Observed
+  // in the wild — an agent explaining this very pattern list matched three of
+  // them at once and parked autopilot on a perfectly idle screen.
+  //
+  // A real dialog takes over the input area, so a visible composer is proof
+  // that nothing modal is waiting, whatever the words above it say.
+  const composerVisible = idle.length > 0 && anyMatch(idle, screen);
+  if (anyMatch(question, screen) && !composerVisible) {
+    return { state: STATE.QUESTION, reason: 'modal prompt on screen' };
+  }
 
   if (!sawOutput) return { state: STATE.BOOTING, reason: 'no output yet' };
 

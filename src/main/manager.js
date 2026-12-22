@@ -78,13 +78,35 @@ class SessionManager extends EventEmitter {
       if (s.autopilot) s.armed = true;
     }
     if (patch.profileId !== undefined) s.profileId = patch.profileId;
+    if (patch.mode !== undefined) s.mode = patch.mode === 'goal' ? 'goal' : 'fixed';
+    // Through the session, not by assignment: the goal also lives on disk in
+    // `.autodev/GOAL.md`, and that copy has to be rewritten to match.
+    s.setGoal({ goal: patch.goal, verifyCommand: patch.verifyCommand });
     if (patch.remaining !== undefined) {
       s.remaining = patch.remaining === null ? Infinity : Number(patch.remaining);
+    }
+    // null means "follow the global default"; 0 is a real choice.
+    if (patch.intervalMs !== undefined) {
+      s.intervalMs = patch.intervalMs == null ? null : Number(patch.intervalMs);
     }
     if (patch.paused === true) s.pause('paused by user');
     if (patch.paused === false) s.resume();
     this.persist();
     this.emit('state', s.snapshot());
+    return s.snapshot();
+  }
+
+  restoreCheckpoint(id, sha) {
+    const s = this.sessions.get(id);
+    if (!s) return { ok: false, error: 'no session' };
+    return s.restoreCheckpoint(sha);
+  }
+
+  /** Interrupt whatever the agent is doing and stop feeding it. */
+  stop(id) {
+    const s = this.sessions.get(id);
+    if (!s) return null;
+    s.stop();
     return s.snapshot();
   }
 
@@ -123,6 +145,10 @@ class SessionManager extends EventEmitter {
         command: s.command,
         profileId: s.profileId,
         prompts: s.prompts,
+        mode: s.mode,
+        goal: s.goal,
+        verifyCommand: s.verifyCommand,
+        intervalMs: s.intervalMs,
         usedAt: Date.now(),
       });
     }

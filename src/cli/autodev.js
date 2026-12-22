@@ -9,6 +9,7 @@
  * If the app is not running it is launched first and the request retried.
  */
 
+const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -41,17 +42,46 @@ function send(msg, { timeoutMs = 5000 } = {}) {
 }
 
 /**
- * Start the app so a bare `autodev run` works from a cold machine.
+ * Where an installed AutoDev lives on each platform.
  *
- * AUTODEV_APP points at an installed build; otherwise this is a dev checkout
- * and Electron is next door in node_modules.
+ * Checked before the development checkout so the command keeps working after
+ * the repo is moved or deleted — which is otherwise exactly what breaks a
+ * `npm link`ed CLI.
+ */
+function installedApp() {
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'AutoDev', 'AutoDev.exe'),
+        path.join(process.env.PROGRAMFILES || '', 'AutoDev', 'AutoDev.exe'),
+      ]
+    : process.platform === 'darwin'
+      ? [
+          '/Applications/AutoDev.app/Contents/MacOS/AutoDev',
+          path.join(home, 'Applications', 'AutoDev.app', 'Contents', 'MacOS', 'AutoDev'),
+        ]
+      : [path.join(home, '.local', 'bin', 'AutoDev')];
+
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+/**
+ * Start the app so a bare `autodev` works from a cold machine.
+ *
+ * AUTODEV_APP wins, then an installed build, then the development checkout.
  */
 function launchApp() {
-  const installed = process.env.AUTODEV_APP;
-  const [bin, args] = installed
-    ? [installed, []]
-    : [require(path.join(APP_ROOT, 'node_modules', 'electron')), [APP_ROOT]];
-  spawn(bin, args, { detached: true, stdio: 'ignore' }).unref();
+  const explicit = process.env.AUTODEV_APP;
+  const installed = explicit || installedApp();
+  if (installed) {
+    spawn(installed, [], { detached: true, stdio: 'ignore' }).unref();
+    return;
+  }
+  const electron = require(path.join(APP_ROOT, 'node_modules', 'electron'));
+  spawn(electron, [APP_ROOT], { detached: true, stdio: 'ignore' }).unref();
 }
 
 async function sendOrLaunch(msg) {
@@ -104,6 +134,7 @@ function fmtSessions(list) {
 const USAGE = `autodev — AI 에이전트 자동주입 컨트롤러
 
   autodev                       현재 폴더를 지난번 설정 그대로 다시 시작
+  autodev --new                 같은 폴더에 세션을 하나 더 추가
                                 (처음 보는 폴더면 앱에서 옵션 시트를 엽니다)
   autodev "프롬프트"             현재 폴더에서 그 프롬프트로 시작
   autodev open                  퀵 런처 열기 (Ctrl+Alt+Space와 동일)
@@ -117,6 +148,7 @@ const USAGE = `autodev — AI 에이전트 자동주입 컨트롤러
 
   autodev ls                    세션 목록
   autodev on|off [id|all]       자동주입 켜기/끄기
+  autodev stop [id|all]         진행 중인 작업을 중단 (에이전트에 인터럽트 + 자동주입 off)
   autodev prompt <id> <text>    프롬프트 교체
   autodev send <id> <text>      지금 한 번 주입
   autodev kill <id|all>         세션 종료
@@ -133,9 +165,18 @@ async function main() {
     // The folder remembers what it was last run with; a folder we have never
     // seen hands off to the app's sheet rather than guessing.
     case undefined: {
-      const r = await sendOrLaunch({ cmd: 'quickStart', cwd: process.cwd() });
+      const r = await sendOrLaunch({
+        cmd: 'quickStart',
+        cwd: process.cwd(),
+        // `--new` adds a second session in a folder that already has one.
+        additional: !!flags.new,
+      });
       if (r.action === 'started') console.log(`▶ ${r.name} — "${r.prompt}"  (${r.command})`);
-      else if (r.action === 'focused') console.log(`이미 실행 중: ${r.name}`);
+      else if (r.action === 'focused') {
+        console.log(`이미 실행 중: ${r.name}`
+          + (r.siblings > 1 ? ` (이 폴더에 ${r.siblings}개)` : '')
+          + '  —  하나 더 띄우려면: autodev --new');
+      }
       else console.log('처음 보는 폴더입니다 — 앱에서 옵션을 골라주세요.');
       return;
     }
@@ -178,6 +219,17 @@ async function main() {
       const ids = target === 'all' ? list.map((s) => s.id) : [target];
       for (const id of ids) await send({ cmd: 'update', id, patch: { autopilot: want } });
       console.log(`${ids.length} session(s) autopilot ${want ? 'ON' : 'OFF'}`);
+      return;
+    }
+
+    // Stop, from wherever you happen to be. Reaching a runaway agent should
+    // not require finding the window first.
+    case 'stop': {
+      const target = args[0] || 'all';
+      const list = await sendOrLaunch({ cmd: 'list' });
+      const ids = target === 'all' ? list.map((s) => s.id) : [target];
+      for (const id of ids) await send({ cmd: 'stop', id });
+      console.log(`${ids.length} session(s) stopped — 자동주입도 함께 꺼졌습니다`);
       return;
     }
 

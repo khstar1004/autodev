@@ -9,6 +9,10 @@ function composer() {
   process.stdout.write('  ? for shortcuts\r\n');
 }
 
+// How many turns before the fake agent exits; tests that need a long-running
+// session pass a bigger number.
+const TURNS = Number(process.argv[2] || 3);
+
 let n = 0;
 let buf = '';
 process.stdin.setRawMode && process.stdin.setRawMode(true);
@@ -29,7 +33,7 @@ process.stdin.on('data', (d) => {
         if (ticks >= 2) {
           clearInterval(iv);
           process.stdout.write(`\x1b[2J\x1b[H⏺ done #${n}\r\n`);
-          if (n >= 3) process.exit(0);
+          if (n >= TURNS) process.exit(0);
           composer();
         }
       }, 500);

@@ -33,7 +33,16 @@ if (process.platform === 'win32') {
   }
 }
 
-await rm(stage, { recursive: true, force: true });
+try {
+  await rm(stage, { recursive: true, force: true });
+} catch (e) {
+  // Almost always a previously packaged build still running out of the
+  // staging directory. Saying so beats a bare EBUSY stack trace.
+  console.error(`could not clear the staging directory: ${e.code || e.message}`);
+  console.error(`  ${stage}`);
+  console.error('  a packaged AutoDev may still be running — quit it and try again');
+  process.exit(1);
+}
 
 const target = process.platform === 'win32' ? '--win' : process.platform === 'darwin' ? '--mac' : '--linux';
 const builder = path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder');

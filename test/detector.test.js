@@ -31,6 +31,78 @@ test('a modal choice is not idle', () => {
   assert.equal(at('Do you want to proceed?\n❯ 1. Yes\n  2. No', 9000).state, STATE.QUESTION);
 });
 
+// Measured against real Claude Code: the agent described this app's own
+// pattern list back to itself, and the words matched while nothing at all was
+// waiting. A visible composer is the proof that no dialog is open.
+test('dialog wording inside transcript text does not fake a modal', () => {
+  const transcript = [
+    '⏺ tightened the patterns to structural ones ([y/n],',
+    "  Yes, and don't ask again) so prose stops parking autopilot.",
+    '',
+    composer,
+  ].join('\n');
+  assert.equal(at(transcript, 9000).state, STATE.IDLE);
+});
+
+test('a real dialog still wins, because it replaces the composer', () => {
+  assert.equal(
+    at("Do you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do", 9000).state,
+    STATE.QUESTION,
+  );
+});
+
+// Claude Code 2.1.x, captured from live sessions. The composer is a full-width
+// rule, the `❯` line, and a second rule — and the `❯` line is almost never the
+// bare `❯` the old pattern insisted on.
+const RULE = '─'.repeat(110);
+
+test('2.x composer showing its placeholder hint is idle', () => {
+  const screen = [
+    '✻ Crunched for 6s',
+    '',
+    RULE,
+    '❯ Try "how do I log an error?"',
+    RULE,
+    '  ⏵⏵ auto mode on (shift+tab to cycle)',
+  ].join('\n');
+  assert.equal(at(screen, 9000).state, STATE.IDLE);
+});
+
+// What a stuck session actually looked like: the rule filled the row exactly,
+// so `❯` wrapped onto the end of it and the placeholder onto the next line.
+// Nothing matched, autopilot sat at "작업 중" for minutes and never injected.
+test('2.x composer wrapped onto the end of its rule is still idle', () => {
+  const screen = [
+    ' ⚠ 1 MCP server needs authentication · run /mcp',
+    '',
+    RULE + '❯ ',
+    'Tr',
+    RULE,
+    '  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents',
+  ].join('\n');
+  assert.equal(at(screen, 9000).state, STATE.IDLE);
+});
+
+// 2.x echoes past user turns with the same `❯` prefix, so the marker alone
+// says nothing. Only the one sitting under a rule is the live composer.
+test('an echoed user turn is not a composer', () => {
+  const screen = [
+    '❯ Run this bash command for me, nothing else: python -c "print(1)"',
+    '',
+    '  Ran 1 shell command',
+    '',
+    '● Output: 1',
+  ].join('\n');
+  const r = at(screen, 9000);
+  assert.equal(r.state, STATE.BUSY);
+  assert.equal(r.reason, 'silent but composer not visible');
+});
+
+test('a selection cursor under a rule is a dialog, not a composer', () => {
+  const screen = [RULE, '❯ 1. Yes', '  2. No', RULE].join('\n');
+  assert.equal(at(screen, 9000).state, STATE.QUESTION);
+});
+
 test('no output yet means booting', () => {
   const r = classify({ screen: '', silentMs: 9000, quietMs: 1500, profile: claude, sawOutput: false });
   assert.equal(r.state, STATE.BOOTING);
@@ -59,6 +131,42 @@ test('shell detection does not fire on an agent composer', () => {
   assert.equal(looksLikeShell(composer), false);
   assert.equal(looksLikeShell('user@box:~/src$'), true);
   assert.equal(looksLikeShell('PS C:\\repo>'), true);
+});
+
+// Measured against real Codex CLI: its trust dialog explains the risk with the
+// sentence "Working with untrusted contents…", which the old busy pattern
+// matched — reporting "작업 중" for a screen that was blocking on a human.
+test('codex trust dialog reads as a question, not as busy', () => {
+  const screen = [
+    '  Do you trust the contents of this directory? Working with untrusted contents comes with',
+    '  higher risk of prompt injection.',
+    '',
+    '› 1. Yes, continue',
+    '  2. No, quit',
+    '',
+    '  Press enter to continue',
+  ].join('\n');
+  assert.equal(at(screen, 9000, getProfile('codex')).state, STATE.QUESTION);
+});
+
+test('current Codex composer with its placeholder is idle', () => {
+  const screen = [
+    'May the source be with you.',
+    '',
+    '› Ask Codex to do anything',
+    '? for shortcuts',
+  ].join('\n');
+  assert.equal(at(screen, 9000, getProfile('codex')).state, STATE.IDLE);
+});
+
+test('Codex stays busy while its Working marker is visible', () => {
+  const screen = [
+    'Working (4m 21s · esc to interrupt) · Running hooks',
+    '',
+    '› Ask Codex to do anything',
+    '? for shortcuts',
+  ].join('\n');
+  assert.equal(at(screen, 9000, getProfile('codex')).state, STATE.BUSY);
 });
 
 test('resume time parses relative and absolute hints', () => {

@@ -9,7 +9,19 @@ const DEFAULTS = {
   cooldownMs: 3000,        // floor between two injections on one session
   submitDelayMs: 150,      // gap between pasting text and pressing Enter
   stuckMs: 25000,          // no reaction after an injection -> flag as stuck
+  keepCheckpoints: true,     // a restore point before every instruction
+  usePlan: true,             // break the goal into a checklist the agent ticks off
+  contextResetCycles: 12,    // goal mode: restart the agent fresh every N rounds
+  composerAgent: 'claude',   // headless CLI used to write the next instruction
+  composerCommand: '',       // '' -> use the built-in for composerAgent
+  composerTimeoutMs: 90000,
+  composerLanguage: 'Korean',
+  composerBudgetUsd: 0,      // ceiling on what one run spends writing instructions; 0 = none
+  verifyTimeoutMs: 180000,
+  stallMs: 600000,         // no PTY output at all while not idle -> something is wrong
   bracketedPaste: true,    // wrap injected text in paste markers
+  autoAcceptStartupGate: true,   // answer the first-run folder-trust gate only
+  startupGateWindowMs: 60000,    // ...and only in the opening minute
   onQuestion: 'pause',     // pause | auto-yes | ignore
   appearance: 'system',    // system | light | dark, mirrors macOS System Settings
   launcherHotkey: 'Control+Alt+Space',   // Spotlight-style quick start

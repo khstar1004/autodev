@@ -30,10 +30,31 @@ const REASON_LABEL = {
   'waiting out fallback window': '무음 확인 중',
   'shell prompt, agent not running': '에이전트가 종료됨',
   'just injected': '방금 주입함',
+  'composing next instruction': '저장소를 보고 지시 작성 중',
 };
 
 const PRESETS = ['계속 고도화해', '테스트 통과시켜', '리팩터링 계속해', '버그 찾아서 고쳐', '문서 업데이트해'];
 const REPEATS = [[null, '무한'], [10, '10회'], [30, '30회'], [50, '50회']];
+
+/**
+ * How long to wait after the agent finishes before injecting again.
+ *
+ * A floor, not a schedule — the loop is driven by the agent going idle, so a
+ * long turn is followed by this gap rather than interrupted by it. Worth
+ * raising when you want a window to read what happened, or to slow down what
+ * an unattended run spends.
+ */
+const INTERVALS = [
+  [0, '바로'], [5000, '5초'], [30000, '30초'], [120000, '2분'], [600000, '10분'],
+];
+
+/**
+ * What one run may spend writing its own instructions, in dollars.
+ *
+ * Sized against the measured price of a composer call (~$0.09): $2 is about
+ * twenty cycles, $20 is a night that got away from you.
+ */
+const BUDGETS = [[0, '없음'], [2, '$2'], [5, '$5'], [10, '$10'], [20, '$20']];
 
 const state = { sessions: [], activeId: null, config: {}, profiles: [] };
 
@@ -93,6 +114,7 @@ const GLYPHS = {
   chevron: 'M9.6 5.8 15.8 12l-6.2 6.2',
   bolt: 'M13.2 3.2 5.6 13.4h5.1l-.9 7.4 7.6-10.2h-5.1z',
   more: 'M6 12h.01M12 12h.01M18 12h.01',
+  stop: 'M7.6 7.6h8.8v8.8H7.6z',
 };
 
 function icon(name, size = 16) {
@@ -148,11 +170,16 @@ function reasonText(reason) {
 function statusText(s) {
   if (s.exited) return '종료됨';
   if (s.paused) return s.pausedReason;
+  // A stopped run sits at an idle composer looking exactly like one that is
+  // about to be fed. Saying which it is answers the question the user has
+  // right after pressing 중단: did that take?
+  if (!s.autopilot && s.state === 'idle') return '자동 주입 꺼짐';
   return STATE_LABEL[s.state] || s.state;
 }
 
 function dotClass(s) {
-  return `status-dot ${s.paused || s.exited ? '' : s.state}`;
+  if (s.paused || s.exited || !s.autopilot) return 'status-dot';
+  return `status-dot ${s.state}`;
 }
 
 function shortPath(p) {
@@ -272,31 +299,118 @@ function buildMain() {
   renderDetail(true);
 }
 
+/**
+ * Sessions grouped by the folder they run in.
+ *
+ * A flat list stops working as soon as one repository holds several runs:
+ * `repo`, `repo 2`, `repo 3` sit next to `other-repo` with nothing to say
+ * which belongs to which, and the names say nothing about what each one is
+ * doing. Grouping answers the first question, and showing the prompt under
+ * the name answers the second — the prompt is the only thing that actually
+ * differs between siblings.
+ */
 function renderSidebar() {
   const list = document.getElementById('sidebar-list');
   if (!list) return;
+
   if (!state.sessions.length) {
     fill(list, h('div', { class: 'tiny dim', style: 'padding:10px 8px' }, '세션 없음'));
     return;
   }
-  fill(list, state.sessions.map((s) =>
-    h('div', {
-      class: `s-row${s.id === state.activeId ? ' on' : ''}`,
-      onclick: () => selectSession(s.id),
-    },
-      h('span', { class: dotClass(s) }),
-      h('div', { class: 'grow' },
-        h('div', { class: 'name ellipsis' }, s.name),
-        h('div', { class: 'tiny dim ellipsis' }, `${statusText(s)} · ${s.injections}회`),
-      ),
-    )));
+
+  // Folders in the order their first session appears, so the list does not
+  // reshuffle under the pointer as states change.
+  const groups = new Map();
+  for (const s of state.sessions) {
+    if (!groups.has(s.cwd)) groups.set(s.cwd, []);
+    groups.get(s.cwd).push(s);
+  }
+
+  fill(list, [...groups].map(([cwd, sessions]) => h('div', { class: 'group-block' },
+    h('div', { class: 'folder-head', title: cwd },
+      h('span', { class: 'grow ellipsis' }, shortPath(cwd)),
+      sessions.length > 1 ? h('span', { class: 'folder-count' }, String(sessions.length)) : null,
+      h('button', {
+        class: 'icon-btn f-add',
+        title: '이 폴더에 세션 추가',
+        onclick: (e) => { e.stopPropagation(); openNewSheet(cwd); },
+      }, icon('plus', 13)),
+    ),
+    ...sessions.map((s) => sessionRow(s, sessions.length > 1)),
+  )));
 }
 
-function renderDetail(rebuild) {
+/**
+ * One session.
+ *
+ * The second line is the prompt, because that is what tells two runs in the
+ * same folder apart. When something is wrong — paused, waiting on a dialog,
+ * exited — that takes the line instead: a stuck session has to say so before
+ * it says what it was going to do.
+ */
+function sessionRow(s, sibling) {
+  const normal = !s.paused && !s.exited && s.autopilot
+    && (s.state === 'busy' || s.state === 'idle' || s.state === 'booting');
+  const label = s.mode === 'goal' ? (s.goal || '목표 미설정') : (s.prompts[0] || '');
+
+  return h('div', {
+    class: `s-row${s.id === state.activeId ? ' on' : ''}`,
+    onclick: () => selectSession(s.id),
+    ondblclick: () => renameSession(s),
+    title: `${s.name}\n${label}`,
+  },
+    h('span', { class: dotClass(s) }),
+    h('div', { class: 'grow' },
+      h('div', { class: 'row', style: 'gap:6px' },
+        h('span', { class: 'name ellipsis grow' }, sibling ? s.name : shortName(s)),
+        h('span', { class: 'tiny dim' }, String(s.injections)),
+      ),
+      h('div', { class: 'tiny dim ellipsis' }, normal ? label : `${statusText(s)} · ${label}`),
+    ),
+  );
+}
+
+/** A lone session in a folder repeats the folder header; show the agent instead. */
+function shortName(s) {
+  return s.name;
+}
+
+/** Double-clicking a row renames it — siblings need names a human chose. */
+function renameSession(s) {
+  const input = h('input', { class: 'input', placeholder: '세션 이름' });
+  input.value = s.name;
+  sheet('세션 이름', h('div', {},
+    input,
+    h('div', { class: 'tiny dim', style: 'margin-top:6px' },
+      '같은 폴더에 여러 세션을 돌릴 때, 무엇을 맡았는지 적어두면 알림에도 그 이름이 뜹니다.'),
+  ), (dismiss) => h('div', { class: 'foot' },
+    h('button', { class: 'btn', onclick: dismiss }, '취소'),
+    h('button', {
+      class: 'btn filled',
+      onclick: () => {
+        const name = input.value.trim();
+        if (name) cmd({ cmd: 'update', id: s.id, patch: { name } });
+        dismiss();
+      },
+    }, '저장'),
+  ));
+  setTimeout(() => { input.focus(); input.select(); }, 60);
+}
+
+/**
+ * The toolbar for the selected session.
+ *
+ * Its primary button follows the state: while the agent is working the useful
+ * action is to stop it, and while it is free the useful action is to say the
+ * next thing. One button that is always the right one beats two that are
+ * mostly wrong.
+ */
+function renderTitlebar(s) {
   const bar = document.getElementById('titlebar');
-  const content = document.getElementById('content');
-  if (!bar || !content) return;
-  const s = byId(state.activeId);
+  if (!bar) return;
+
+  const working = s && !s.exited && !s.paused
+    && (s.state === 'busy' || s.state === 'booting' || s.composing);
 
   fill(bar,
     h('h1', { class: 'ellipsis' }, s ? s.name : ''),
@@ -305,11 +419,21 @@ function renderDetail(rebuild) {
     s && (s.exited
       ? h('button', { class: 'btn', onclick: () => cmd({ cmd: 'restart', id: s.id }) },
           icon('restart', 13), '다시 실행')
-      : h('button', { class: 'btn', title: '⌘↩', onclick: () => injectNow(s) }, '지금 주입')),
+      : working
+        ? h('button', { class: 'btn danger', title: '⌘.', onclick: () => cmd({ cmd: 'stop', id: s.id }) },
+            icon('stop', 12), '중단')
+        : h('button', { class: 'btn', title: '⌘↩', onclick: () => injectNow(s) }, '지금 주입')),
     s && h('button', { class: 'icon-btn', title: '더 보기', onclick: (e) => openMoreMenu(e, s) }, icon('more')),
     h('button', { class: 'icon-btn', title: '오버레이', onclick: () => cmd({ cmd: 'overlay', show: true }) }, icon('panel')),
     h('button', { class: 'icon-btn', title: '설정  ⌘,', onclick: openSettingsSheet }, icon('gear')),
   );
+}
+
+function renderDetail(rebuild) {
+  const content = document.getElementById('content');
+  if (!content) return;
+  const s = byId(state.activeId);
+  renderTitlebar(s);
 
   if (!s) {
     fill(content, dropZone());
@@ -329,6 +453,16 @@ function renderDetail(rebuild) {
   showTerm(s.id);
 }
 
+/**
+ * Is there something in flight worth stopping?
+ *
+ * Anything but a free composer: the agent working, a dialog waiting, or a
+ * round of ours out collecting signals and writing the next instruction.
+ */
+function working(s) {
+  return !s.exited && (s.composing || (s.state !== 'idle' && s.state !== 'shell'));
+}
+
 function injectNow(s) {
   cmd({ cmd: 'inject', id: s.id, text: s.prompts[0] || '' });
 }
@@ -336,26 +470,182 @@ function injectNow(s) {
 function renderSettingsGroup(s) {
   const g = document.getElementById('settings-group');
   if (!g) return;
+  const goalMode = s.mode === 'goal';
+
   fill(g,
     h('div', { class: 'item' },
       h('span', { class: 'k grow' }, '자동 주입',
         h('div', { class: 'tiny dim', style: 'font-weight:400' }, '응답이 끝나면 바로 다음 말을 넣습니다')),
       toggleEl(s.autopilot, (v) => cmd({ cmd: 'update', id: s.id, patch: { autopilot: v } })),
     ),
-    // A disclosure row, not a text field: prompts are a list, and a single
-    // field would have to invent a separator that collides with real prompts.
-    h('button', { class: 'item disclosure', onclick: () => openPromptSheet(s) },
-      h('span', { class: 'k' }, '프롬프트'),
-      h('span', { class: 'grow ellipsis dim', style: 'text-align:right' },
-        s.prompts[0] + (s.prompts.length > 1 ? `  외 ${s.prompts.length - 1}개` : '')),
-      h('span', { class: 'dim' }, icon('chevron', 12)),
+
+    h('div', { class: 'item' },
+      h('span', { class: 'k grow' }, '무엇을 넣을지',
+        h('div', { class: 'tiny dim', style: 'font-weight:400' },
+          goalMode ? '매번 저장소 상태를 보고 다음 지시를 새로 씁니다' : '적어둔 프롬프트를 순서대로 넣습니다')),
+      segEl([['fixed', '고정'], ['goal', '목표 기반']], s.mode || 'fixed',
+        (v) => cmd({ cmd: 'update', id: s.id, patch: { mode: v } })),
     ),
+
+    goalMode
+      ? h('button', { class: 'item disclosure', onclick: () => openGoalSheet(s) },
+          h('span', { class: 'k' }, '목표'),
+          h('span', { class: 'grow ellipsis dim', style: 'text-align:right' },
+            s.goal || '설정해야 시작합니다'),
+          h('span', { class: 'dim' }, icon('chevron', 12)),
+        )
+      // A disclosure row, not a text field: prompts are a list, and a single
+      // field would have to invent a separator that collides with real prompts.
+      : h('button', { class: 'item disclosure', onclick: () => openPromptSheet(s) },
+          h('span', { class: 'k' }, '프롬프트'),
+          h('span', { class: 'grow ellipsis dim', style: 'text-align:right' },
+            s.prompts[0] + (s.prompts.length > 1 ? `  외 ${s.prompts.length - 1}개` : '')),
+          h('span', { class: 'dim' }, icon('chevron', 12)),
+        ),
+
+    goalMode && s.plan
+      ? h('button', { class: 'item disclosure', onclick: () => cmd({ cmd: 'openFolder', cwd: s.cwd }) },
+          h('span', { class: 'k' }, '진행'),
+          h('div', { class: 'grow', style: 'display:flex;align-items:center;gap:10px;justify-content:flex-end' },
+            h('span', { class: 'tiny dim ellipsis' },
+              s.plan.current ? `다음: ${s.plan.current}` : '모든 단계 완료'),
+            h('div', { class: 'progress' },
+              h('div', { class: 'progress-fill', style: `width:${Math.round(100 * s.plan.done / s.plan.total)}%` })),
+            h('span', { class: 'tiny dim', style: 'font-variant-numeric:tabular-nums' },
+              `${s.plan.done}/${s.plan.total}`),
+          ),
+        )
+      : null,
+
+    s.history && s.history.length
+      ? h('button', { class: 'item disclosure', onclick: () => openHistorySheet(s) },
+          h('span', { class: 'k' }, '보낸 지시'),
+          h('span', { class: 'grow ellipsis dim', style: 'text-align:right' },
+            s.history[s.history.length - 1]),
+          h('span', { class: 'dim' }, icon('chevron', 12)),
+        )
+      : null,
+
+    h('div', { class: 'item' },
+      h('span', { class: 'k grow' }, '주입 간격',
+        h('div', { class: 'tiny dim', style: 'font-weight:400' }, '응답이 끝난 뒤 최소 대기')),
+      segEl(INTERVALS, nearestInterval(s.effectiveInterval),
+        (v) => cmd({ cmd: 'update', id: s.id, patch: { intervalMs: v } })),
+    ),
+
     h('div', { class: 'item' },
       h('span', { class: 'k grow' }, '반복'),
       segEl(REPEATS, s.remaining == null ? null : nearestRepeat(s.remaining),
         (v) => cmd({ cmd: 'update', id: s.id, patch: { remaining: v } })),
     ),
   );
+}
+
+/** Goal, and the command that decides whether the goal is met. */
+function openGoalSheet(s) {
+  const goal = h('textarea', { class: 'input', rows: 4, placeholder: '예: 테스트를 모두 통과시키고 README를 최신으로 유지한다' });
+  goal.value = s.goal || '';
+  const verify = h('input', { class: 'input mono', placeholder: '예: npm test  (비우면 실행 안 함)' });
+  verify.value = s.verifyCommand || '';
+
+  const body = h('div', { style: 'display:flex;flex-direction:column;gap:14px' },
+    h('div', {}, h('div', { class: 'label' }, '목표'), goal),
+    h('div', {},
+      h('div', { class: 'label' }, '검증 명령'),
+      verify,
+      h('div', { class: 'tiny dim', style: 'margin-top:6px' },
+        '매 주입 직전에 이 명령을 돌려서 결과를 다음 지시에 넣습니다. 실패하면 그 실패를 고치라고 시킵니다.'),
+    ),
+    h('div', { class: 'warn' }, '⚠', h('span', {}, '이 명령은 작업 폴더에서 그대로 실행됩니다.')),
+    h('div', {},
+      h('div', { class: 'label' }, '컨텍스트 리셋'),
+      segEl([[0, '안 함'], [8, '8사이클'], [12, '12사이클'], [24, '24사이클']],
+        state.config.contextResetCycles || 0,
+        (v) => { setConfig({ contextResetCycles: v }); }),
+      h('div', { class: 'tiny dim', style: 'margin-top:6px' },
+        '오래 이어진 대화는 흐트러지고, 컴팩션이 초기 제약을 지웁니다. '
+        + '주기적으로 에이전트를 새로 띄우고 .autodev/GOAL.md·JOURNAL.md에서 이어가게 합니다.'),
+    ),
+  );
+
+  sheet('목표 기반 진행', body, (dismiss) => h('div', { class: 'foot' },
+    h('button', { class: 'btn', onclick: dismiss }, '취소'),
+    h('button', {
+      class: 'btn filled',
+      onclick: () => {
+        cmd({ cmd: 'update', id: s.id, patch: { goal: goal.value.trim(), verifyCommand: verify.value.trim() } });
+        dismiss();
+      },
+    }, '저장'),
+  ));
+  setTimeout(() => goal.focus(), 60);
+}
+
+/** What the session has actually been told, oldest first. */
+function openHistorySheet(s) {
+  const body = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+    ...s.history.map((t, i) => h('div', { class: 'hist-row' },
+      h('span', { class: 'hist-n' }, String(s.injections - s.history.length + i + 1)),
+      h('span', { class: 'grow' }, t),
+    )),
+    s.lastComposeError
+      ? h('div', { class: 'warn' }, '⚠', h('span', {}, `지시 작성 실패로 고정 프롬프트를 썼습니다 — ${s.lastComposeError}`))
+      : null,
+  );
+  sheet('보낸 지시', body, (dismiss) => h('div', { class: 'foot' },
+    h('button', { class: 'btn filled', onclick: dismiss }, '닫기'),
+  ));
+}
+
+function renderStatusRow(s) {
+  const row = document.getElementById('status-row');
+  if (!row) return;
+  row.dataset.sid = s.id;
+  const bits = [
+    `주입 ${s.injections}회`,
+    s.lastInjectAt && relTime(s.lastInjectAt),
+    duration(s.startedAt),
+    s.resumeAt && `${new Date(s.resumeAt).toLocaleTimeString()} 재개`,
+    s.stalledRounds >= 2 && `정체 ${s.stalledRounds}회`,
+    s.contextResets ? `컨텍스트 리셋 ${s.contextResets}회` : null,
+    s.composerCalls ? costLabel(s) : null,
+    waitLabel(s),
+  ].filter(Boolean);
+
+  const OUTCOME = {
+    progressed: ['변경됨', 'ok'],
+    fixed: ['검증 복구', 'ok'],
+    stalled: ['변화 없음', 'warn'],
+    regressed: ['검증이 깨짐', 'bad'],
+    // The tree could not be read — a folder that is not a repository, or a git
+    // call that failed. Saying so beats showing "변화 없음", which is a claim.
+    unknown: ['측정 불가', 'warn'],
+  };
+  const oc = OUTCOME[s.lastOutcome];
+
+  fill(row,
+    h('span', { class: dotClass(s) }),
+    h('span', { class: 'st' }, s.composing ? '지시 작성 중' : statusText(s)),
+    h('span', { class: 'tiny dim' }, bits.join('  ·  ')),
+    s.verify
+      ? h('span', { class: `verify ${s.verify.ok ? 'ok' : 'bad'}` },
+          (s.verify.ok ? '검증 통과' : `검증 실패 (${s.verify.code})`)
+          + (s.verify.cached ? ' (캐시)' : ''))
+      : null,
+    oc ? h('span', { class: `verify ${oc[1]}` }, oc[0]) : null,
+    s.tampering
+      ? h('span', { class: 'verify bad', title: '테스트를 약화시켜 통과시키려는 변경이 감지됨' },
+          `테스트 약화 감지`)
+      : null,
+    h('div', { class: 'grow' }),
+    h('span', { class: 'tiny dim ellipsis', title: '판정 근거' }, reasonText(s.reason)),
+  );
+}
+
+/** Snap an arbitrary millisecond value onto the nearest preset. */
+function nearestInterval(ms) {
+  const vals = INTERVALS.map(([v]) => v);
+  return vals.includes(ms) ? ms : vals.reduce((a, b) => (Math.abs(b - ms) < Math.abs(a - ms) ? b : a));
 }
 
 /** Map a live countdown back onto the nearest preset so the segment lights up. */
@@ -368,6 +658,37 @@ function nearestRepeat(n) {
  * "3분 전", "1시간 24분째" — an unattended run is judged by elapsed time far
  * more than by a raw counter, so the status line leads with it.
  */
+/**
+ * What the run has spent writing its own instructions.
+ *
+ * A loop that calls a model on every cycle is spending money while the user is
+ * asleep; the number belongs on screen next to the counters, not hidden.
+ */
+/**
+ * Time left before the next injection is allowed.
+ *
+ * Without this the pacing is invisible: a run that looks like it is firing
+ * constantly and a run that is waiting two minutes are the same screen.
+ */
+function waitLabel(s) {
+  if (!s.autopilot || s.paused || s.exited || s.state !== 'idle') return null;
+  const left = (s.nextInjectAt || 0) - Date.now();
+  if (left <= 500) return null;
+  return left >= 60000
+    ? `다음 주입까지 ${Math.ceil(left / 60000)}분`
+    : `다음 주입까지 ${Math.ceil(left / 1000)}초`;
+}
+
+function costLabel(s) {
+  const calls = `지시 작성 ${s.composerCalls}회`;
+  if (!s.composerCostUsd) return calls;
+  const usd = s.composerCostUsd;
+  const spent = `$${usd < 1 ? usd.toFixed(2) : usd.toFixed(1)}`;
+  // With a ceiling set, the number only means something next to the ceiling:
+  // "$1.07" is unreadable, "$1.07 / $5" says how much of the night is left.
+  return `${calls} · ${spent}${s.composerBudgetUsd ? ` / $${s.composerBudgetUsd}` : ''}`;
+}
+
 function relTime(ms) {
   if (!ms) return null;
   const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -387,26 +708,6 @@ function duration(ms) {
   return `${Math.floor(min / 60)}시간 ${min % 60}분째`;
 }
 
-function renderStatusRow(s) {
-  const row = document.getElementById('status-row');
-  if (!row) return;
-  row.dataset.sid = s.id;
-  const bits = [
-    `주입 ${s.injections}회`,
-    s.lastInjectAt && relTime(s.lastInjectAt),
-    duration(s.startedAt),
-    s.resumeAt && `${new Date(s.resumeAt).toLocaleTimeString()} 재개`,
-  ].filter(Boolean);
-
-  fill(row,
-    h('span', { class: dotClass(s) }),
-    h('span', { class: 'st' }, statusText(s)),
-    h('span', { class: 'tiny dim' }, bits.join('  ·  ')),
-    h('div', { class: 'grow' }),
-    h('span', { class: 'tiny dim ellipsis', title: '판정 근거' }, reasonText(s.reason)),
-  );
-}
-
 /** Popover menu for the actions that should not sit in the toolbar. */
 function openMoreMenu(e, s) {
   document.querySelectorAll('.menu').forEach((m) => m.remove());
@@ -417,8 +718,16 @@ function openMoreMenu(e, s) {
   }, label);
 
   const menu = h('div', { class: 'menu', style: `top:${rect.bottom + 6}px; right:${window.innerWidth - rect.right}px` },
+    // Several sessions in one folder is a normal way to work — a second
+    // prompt against the same repository. It had no button anywhere, only a
+    // `--new` flag on the CLI, which is not a feature anyone will find.
+    item('이 폴더에 세션 추가…', () => openNewSheet(s.cwd)),
     item('다시 실행', () => cmd({ cmd: 'restart', id: s.id })),
     item('폴더 열기', () => cmd({ cmd: 'openFolder', cwd: s.cwd })),
+    s.checkpoints && s.checkpoints.length
+      ? item('사이클 되돌리기…', () => openRestoreSheet(s))
+      : null,
+    item('지금 중단', () => cmd({ cmd: 'stop', id: s.id })),
     item(s.paused ? '재개' : '일시정지', () => cmd({ cmd: 'update', id: s.id, patch: { paused: !s.paused } })),
     h('div', { class: 'menu-sep' }),
     item('세션 종료…', () => confirmSheet({
@@ -435,6 +744,40 @@ function openMoreMenu(e, s) {
     menu.remove();
     document.removeEventListener('click', once);
   }, { once: true }), 0);
+}
+
+/**
+ * Restore points, newest first.
+ *
+ * Undoing an agent's work is never done automatically — the run is unattended,
+ * and that is exactly when a silent revert would be hardest to notice. This
+ * makes it one click when a cycle turns out to have broken something.
+ */
+function openRestoreSheet(s) {
+  const list = [...s.checkpoints].reverse();
+  const body = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+    h('div', { class: 'tiny dim' },
+      '선택한 지시를 보내기 *직전* 상태로 추적 중인 파일을 되돌립니다. '
+      + '그 뒤에 새로 만들어진 파일은 지우지 않습니다.'),
+    ...list.map((c) => h('button', {
+      class: 'pickrow',
+      style: 'padding:9px 12px',
+      onclick: async () => {
+        const r = await cmd({ cmd: 'restore', id: s.id, sha: c.sha });
+        if (!r || r.ok === false) alert(`되돌리지 못했습니다: ${(r && r.error) || '알 수 없는 오류'}`);
+        document.querySelectorAll('.scrim').forEach((e) => e.remove());
+      },
+    },
+      h('span', { class: 'hist-n' }, String(c.cycle)),
+      h('div', { class: 'grow' },
+        h('div', { class: 'ellipsis tiny' }, c.instruction),
+        h('div', { class: 'tiny dim mono' }, `${c.sha.slice(0, 8)} · ${relTime(c.at)}`),
+      ),
+    )),
+  );
+  sheet('되돌릴 지점 선택', body, (dismiss) => h('div', { class: 'foot' },
+    h('button', { class: 'btn', onclick: dismiss }, '취소'),
+  ));
 }
 
 /** Prompt list editor — one prompt per line, cycled in order. */
@@ -545,6 +888,10 @@ async function openNewSheet(presetFolder) {
     prompt: PRESETS[0],
     times: null,
     override: '',
+    mode: 'fixed',
+    goal: '',
+    verifyCommand: '',
+    name: '',
   };
 
   const body = h('div', { style: 'display:flex;flex-direction:column;gap:16px' });
@@ -557,6 +904,17 @@ async function openNewSheet(presetFolder) {
       || await cmd({ cmd: 'buildCommand', profileId: pick.profileId, resume: pick.resume, unattended: pick.unattended });
 
     fill(body,
+      // Several sessions in one folder is a normal way to work — different
+      // prompts against the same repository. Say so rather than letting it
+      // look like a mistake.
+      (() => {
+        const here = state.sessions.filter((x) => x.cwd === pick.cwd);
+        return here.length
+          ? h('div', { class: 'tiny dim', style: 'text-align:center' },
+              `이 폴더에 이미 ${here.length}개 실행 중 — 다른 프롬프트로 하나 더 추가합니다`)
+          : null;
+      })(),
+
       labelled('작업 폴더',
         h('div', { style: 'display:flex;flex-direction:column;gap:6px' },
           h('button', {
@@ -601,7 +959,29 @@ async function openNewSheet(presetFolder) {
       pick.unattended && h('div', { class: 'warn' }, '⚠', h('span', {},
         '에이전트가 파일 수정·명령 실행을 승인 없이 합니다. 되돌릴 수 있는 저장소에서만 쓰세요.')),
 
-      labelled('프롬프트',
+      labelled('무엇을 넣을지', h('div', {},
+        segEl([['fixed', '고정 프롬프트'], ['goal', '목표 기반 (자동 작성)']], pick.mode,
+          (v) => { pick.mode = v; render(); }),
+        h('div', { class: 'tiny dim', style: 'margin-top:6px' }, pick.mode === 'goal'
+          ? '매번 커밋·변경 파일·검증 결과를 읽고 다음 지시를 새로 씁니다.'
+          : '적어둔 문장을 순서대로 반복해서 넣습니다.'),
+      )),
+
+      pick.mode === 'goal' ? labelled('목표', (() => {
+        const t = h('textarea', { class: 'input', rows: 3, placeholder: '예: 테스트를 모두 통과시키고 README를 최신으로 유지한다' });
+        t.value = pick.goal;
+        t.addEventListener('input', () => { pick.goal = t.value; });
+        return t;
+      })()) : null,
+
+      pick.mode === 'goal' ? labelled('검증 명령 (선택)', (() => {
+        const i = h('input', { class: 'input mono', placeholder: '예: npm test' });
+        i.value = pick.verifyCommand;
+        i.addEventListener('input', () => { pick.verifyCommand = i.value; });
+        return i;
+      })()) : null,
+
+      labelled(pick.mode === 'goal' ? '기본 프롬프트 (작성 실패 시 사용)' : '프롬프트',
         h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
           h('div', { class: 'chips' }, PRESETS.map((p) => h('button', {
             class: 'chip',
@@ -618,6 +998,16 @@ async function openNewSheet(presetFolder) {
 
       labelled('반복', segEl(REPEATS, pick.times, (v) => { pick.times = v; render(); })),
 
+      // Siblings in one folder auto-name to `repo`, `repo 2`, `repo 3`, which
+      // says nothing about what each is for. A name the user picked shows up
+      // in the sidebar and in every notification.
+      labelled('이름 (선택)', (() => {
+        const i = h('input', { class: 'input', placeholder: pick.cwd ? shortPath(pick.cwd).split(' / ').pop() : '폴더 이름' });
+        i.value = pick.name;
+        i.addEventListener('input', () => { pick.name = i.value; });
+        return i;
+      })()),
+
       h('details', { class: 'adv' },
         h('summary', {}, `실행: ${composed || '(명령 없음)'}`),
         h('div', { class: 'body' },
@@ -631,7 +1021,7 @@ async function openNewSheet(presetFolder) {
     );
 
     const start = document.getElementById('sheet-start');
-    if (start) start.disabled = !pick.cwd || !composed;
+    if (start) start.disabled = !pick.cwd || !composed || (pick.mode === 'goal' && !pick.goal.trim());
   };
 
   const close = sheet('새 세션', body, (dismiss) => h('div', { class: 'foot' },
@@ -649,6 +1039,10 @@ async function openNewSheet(presetFolder) {
           profileId: pick.profileId,
           prompts: [pick.prompt],
           times: pick.times == null ? undefined : pick.times,
+          mode: pick.mode,
+          goal: pick.goal.trim(),
+          verifyCommand: pick.verifyCommand.trim(),
+          name: pick.name.trim() || undefined,
         });
         dismiss();
       },
@@ -681,6 +1075,13 @@ function openSettingsSheet() {
       segEl([['system', '시스템'], ['light', '라이트'], ['dark', '다크']],
         draft.appearance || 'system', (v) => { draft.appearance = v; setConfig({ appearance: v }); })),
 
+    labelled('기본 주입 간격',
+      h('div', {},
+        segEl(INTERVALS, nearestInterval(draft.cooldownMs), (v) => { draft.cooldownMs = v; render(); }),
+        h('div', { class: 'tiny dim', style: 'margin-top:6px' },
+          '새 세션의 기본값입니다. 세션마다 따로 바꿀 수 있습니다.'),
+      )),
+
     labelled('완료 판정 감도',
       h('div', {},
         segEl(speeds, nearest(speeds, draft.quietMs), (v) => { draft.quietMs = v; render(); }),
@@ -694,13 +1095,49 @@ function openSettingsSheet() {
         segEl([['pause', '멈춤'], ['auto-yes', '자동 승인'], ['ignore', '무시']],
           draft.onQuestion, (v) => { draft.onQuestion = v; render(); }),
       ),
+      h('div', { class: 'item' },
+        h('span', { class: 'k grow' }, '지시를 쓸 모델',
+          h('div', { class: 'tiny dim', style: 'font-weight:400' },
+            // A custom command silently replaces the model picked here, so the
+            // row has to say when one is in effect. Left invisible, a stale
+            // value keeps writing every instruction while the UI still shows
+            // "Claude" — which is exactly how a test stub ended up steering a
+            // real session on this machine.
+            draft.composerCommand
+              ? `아래 "직접 지정" 명령이 대신 쓰이는 중: ${draft.composerCommand}`
+              : '목표 기반 모드에서 다음 지시를 작성합니다')),
+        segEl([['claude', 'Claude'], ['codex', 'Codex']], draft.composerAgent || 'claude',
+          (v) => { draft.composerAgent = v; render(); }),
+      ),
       hotkeyRow('퀵 런처 단축키', 'launcherHotkey', draft),
       hotkeyRow('오버레이 단축키', 'overlayHotkey', draft),
     ),
 
+    labelled('지시 작성 예산',
+      h('div', {},
+        segEl(BUDGETS, nearest(BUDGETS, draft.composerBudgetUsd || 0),
+          (v) => { draft.composerBudgetUsd = v; render(); }),
+        h('div', { class: 'tiny dim', style: 'margin-top:6px' },
+          draft.composerBudgetUsd
+            ? `세션이 지시를 쓰는 데 $${draft.composerBudgetUsd}를 쓰면 스스로 멈춥니다. `
+              + '값을 아는 호출이 끝난 뒤에 판정하므로 한 번(약 $0.09)까지 넘길 수 있습니다.'
+            : '상한 없이 계속 씁니다. 밤새 돌릴 거라면 걸어두는 편이 낫습니다.'),
+        h('div', { class: 'tiny dim', style: 'margin-top:4px' },
+          'AutoDev가 쓰는 돈만 셉니다 — 터미널의 에이전트가 쓰는 돈은 보이지 않습니다. '
+          + '비용을 보고하지 않는 작성기(직접 지정한 명령 등)에서는 이 상한이 걸리지 않습니다.'),
+      )),
+
     h('details', { class: 'adv' },
-      h('summary', {}, '고급 — 감지 패턴 직접 손보기'),
+      h('summary', {}, '고급 — 지시 작성 명령과 감지 패턴'),
       h('div', { class: 'body' },
+        labelled('지시를 쓸 명령 직접 지정', (() => {
+          const i = h('input', { class: 'input mono tiny', placeholder: '비우면 위에서 고른 모델을 씁니다' });
+          i.value = draft.composerCommand || '';
+          i.addEventListener('input', () => { draft.composerCommand = i.value.trim(); });
+          return i;
+        })()),
+        h('div', { class: 'tiny dim' },
+          '프롬프트를 표준입력으로 받아 지시 한 줄을 출력하는 명령이면 무엇이든 됩니다. 채워두면 위의 모델 선택은 무시됩니다.'),
         h('div', { class: 'tiny dim' },
           '에이전트가 화면 문구를 바꾸면 여기서 정규식만 갈아끼우면 됩니다. 한 줄에 하나, 비우면 기본값.'),
         ...state.profiles.filter((p) => p.id !== 'generic').map((p) => {
@@ -737,6 +1174,10 @@ function openSettingsSheet() {
         }
         await setConfig({
           appearance: draft.appearance,
+          cooldownMs: draft.cooldownMs,
+          composerAgent: draft.composerAgent,
+          composerCommand: draft.composerCommand || '',
+          composerBudgetUsd: draft.composerBudgetUsd || 0,
           quietMs: draft.quietMs,
           onQuestion: draft.onQuestion,
           launcherHotkey: draft.launcherHotkey,
@@ -774,7 +1215,9 @@ function buildOverlay() {
     h('div', { class: 'hover' },
       h('div', { class: 'bar' },
         h('span', { class: 'wordmark grow' }, 'AutoDev'),
+        h('span', { class: 'tiny dim', id: 'overlay-count' }, ''),
         toggleEl(state.config.master, (v) => setConfig({ master: v }), true),
+        h('button', { class: 'icon-btn', title: '새 세션', onclick: () => cmd({ cmd: 'openSheet', cwd: '' }) }, icon('plus', 15)),
         h('button', { class: 'icon-btn', title: '창 열기', onclick: () => cmd({ cmd: 'show' }) }, icon('expand', 15)),
         h('button', { class: 'icon-btn', title: '숨기기', onclick: () => cmd({ cmd: 'overlay', show: false }) }, icon('close', 15)),
       ),
@@ -785,9 +1228,25 @@ function buildOverlay() {
   renderOverlayList();
 }
 
+/**
+ * One row per session: what it is doing, and the two things worth doing to it
+ * without opening the window.
+ *
+ * The point of the panel is glanceability, so the row leads with state and
+ * time rather than a name you already know. Actions stay hidden until the
+ * pointer is on the row — an always-on-top panel full of buttons is a panel
+ * you end up hiding.
+ */
 function renderOverlayList() {
   const list = document.getElementById('overlay-list');
   if (!list) return;
+
+  const count = document.getElementById('overlay-count');
+  if (count) {
+    const live = state.sessions.filter((x) => x.autopilot && !x.paused && !x.exited).length;
+    count.textContent = state.sessions.length ? `${live}/${state.sessions.length}` : '';
+  }
+
   if (!state.sessions.length) {
     fill(list, h('div', { style: 'padding:22px 12px;text-align:center' },
       h('div', { class: 'tiny dim', style: 'margin-bottom:10px' }, '실행 중인 세션이 없습니다'),
@@ -795,26 +1254,54 @@ function renderOverlayList() {
     fitOverlay();
     return;
   }
-  fill(list, state.sessions.map((s) =>
-    h('div', { class: 'o-row' },
+
+  fill(list, state.sessions.map((s) => {
+    const sub = [
+      statusText(s),
+      `${s.injections}회`,
+      s.lastInjectAt && relTime(s.lastInjectAt),
+      waitLabel(s),
+    ].filter(Boolean).join(' · ');
+
+    return h('div', {
+      class: `o-row${s.id === state.activeId ? ' on' : ''}`,
+      title: s.cwd,
+      // Clicking a row opens that session in the window — the panel is a way
+      // in, not a dead end.
+      onclick: () => { cmd({ cmd: 'show' }); cmd({ cmd: 'select', id: s.id }); },
+    },
       h('span', { class: dotClass(s) }),
       h('div', { class: 'grow' },
         h('div', { class: 'ellipsis' }, s.name),
-        h('div', { class: 'tiny dim ellipsis' },
-          [statusText(s), `${s.injections}회`, s.lastInjectAt && relTime(s.lastInjectAt)]
-            .filter(Boolean).join(' · ')),
+        h('div', { class: 'tiny dim ellipsis' }, sub),
+      ),
+      h('div', { class: 'o-actions' },
+        s.exited
+          ? h('button', {
+              class: 'icon-btn', title: '다시 실행',
+              onclick: (e) => { e.stopPropagation(); cmd({ cmd: 'restart', id: s.id }); },
+            }, icon('restart', 14))
+          : h('button', {
+              class: 'icon-btn', title: '지금 주입',
+              onclick: (e) => { e.stopPropagation(); cmd({ cmd: 'inject', id: s.id, text: s.prompts[0] || '' }); },
+            }, icon('bolt', 14)),
+        h('button', {
+          class: 'icon-btn', title: '중단',
+          onclick: (e) => { e.stopPropagation(); cmd({ cmd: 'stop', id: s.id }); },
+        }, icon('stop', 13)),
       ),
       toggleEl(s.autopilot, (v) => cmd({ cmd: 'update', id: s.id, patch: { autopilot: v } }), true),
-    )));
+    );
+  }));
   fitOverlay();
 }
 
 /**
  * Ask the main process to shrink-wrap the panel around its content.
  *
- * The panel stretches to fill the window, so measuring the panel itself just
- * reports the window height back. Summing the rows is the only measurement
- * that is independent of the current size.
+ * The panel stretches to fill its window, so measuring the panel itself only
+ * reports the window height back. Summing the rows is the one measurement
+ * that does not depend on the current size.
  */
 function fitOverlay() {
   requestAnimationFrame(() => {
@@ -854,7 +1341,7 @@ function buildLauncher() {
       h('div', { class: 'lq-list', id: 'lq-list' }),
       h('div', { class: 'lq-hint' },
         h('span', {}, h('kbd', {}, '↩'), ' 시작'),
-        h('span', {}, h('kbd', {}, '⇧'), h('kbd', {}, '↩'), ' 옵션 열기'),
+        h('span', {}, h('kbd', {}, '⇧'), h('kbd', {}, '↩'), ' 옵션 · 세션 추가'),
         h('span', {}, h('kbd', {}, '↑'), h('kbd', {}, '↓'), ' 이동'),
         h('span', {}, h('kbd', {}, 'esc'), ' 닫기'),
       ),
@@ -882,7 +1369,7 @@ function fuzzy(needle, hay) {
 }
 
 function looksLikePath(q) {
-  return /^([a-zA-Z]:[\/]|[\/]|~[\/])/.test(q.trim());
+  return /^([a-zA-Z]:[\\/]|[\\/]|~[\\/])/.test(q.trim());
 }
 
 function filterLauncher() {
@@ -890,7 +1377,7 @@ function filterLauncher() {
   launcher.filtered = launcher.items.filter((it) =>
     fuzzy(q, it.name || '') || fuzzy(q, it.cwd || ''));
   if (looksLikePath(q) && !launcher.filtered.some((it) => it.cwd === q)) {
-    launcher.filtered.unshift({ kind: 'path', cwd: q, name: q.split(/[\/]/).filter(Boolean).pop() || q });
+    launcher.filtered.unshift({ kind: 'path', cwd: q, name: q.split(/[\\/]/).filter(Boolean).pop() || q });
   }
   launcher.index = 0;
   renderLauncherList();
@@ -955,7 +1442,6 @@ async function runLauncher(withOptions) {
   if (!it) return;
   if (withOptions || it.kind === 'path') {
     await cmd({ cmd: 'launcher', show: false });
-    await cmd({ cmd: 'show' });
     await cmd({ cmd: 'openSheet', cwd: it.cwd });
     return;
   }
@@ -997,7 +1483,10 @@ function bindKeys() {
     else if (e.key === ',') { openSettingsSheet(); e.preventDefault(); }
     else if (e.key === 'k') { cmd({ cmd: 'launcher', show: true }); e.preventDefault(); }
     else if (e.key === 'w') { cmd({ cmd: 'win', action: 'close' }); e.preventDefault(); }
-    else if (e.key === 'Enter') {
+    else if (e.key === '.') {
+      const s = byId(state.activeId);
+      if (s) { cmd({ cmd: 'stop', id: s.id }); e.preventDefault(); }
+    } else if (e.key === 'Enter') {
       const s = byId(state.activeId);
       if (s && !s.exited) { injectNow(s); e.preventDefault(); }
     } else if (/^[1-9]$/.test(e.key)) {
@@ -1042,7 +1531,13 @@ async function boot() {
     if (view === 'overlay') renderOverlayList();
     else {
       renderSidebar();
-      if (snap.id === state.activeId) { renderSettingsGroup(snap); renderStatusRow(snap); }
+      if (snap.id === state.activeId) {
+        // The toolbar too: its primary button is 중단 while the agent is
+        // working and 지금 주입 when it is free, so it has to follow the state.
+        renderTitlebar(snap);
+        renderSettingsGroup(snap);
+        renderStatusRow(snap);
+      }
     }
   });
 
@@ -1059,7 +1554,7 @@ async function boot() {
       const s = byId(state.activeId);
       if (view === 'main' && s) renderStatusRow(s);
       if (view === 'overlay') renderOverlayList();
-    }, 15000);
+    }, 1000);
   }
 
   api.onSelect((id) => { if (byId(id)) selectSession(id); });
@@ -1092,4 +1587,22 @@ async function boot() {
   }
 }
 
-boot();
+/**
+ * A failed boot has to be visible.
+ *
+ * When `boot()` threw partway through, the window still looked alive — the
+ * sidebar and the empty state had already rendered — but nothing was wired to
+ * the session events, so the list never updated and no shortcut worked. It
+ * looked like an app with nothing running rather than a broken one.
+ */
+boot().catch((e) => {
+  const root = document.getElementById('root');
+  if (!root) return;
+  root.className = 'main';
+  root.style.cssText = 'display:grid;place-items:center;padding:32px;text-align:center';
+  fill(root, h('div', {},
+    h('div', { style: 'font-size:15px;font-weight:650;margin-bottom:8px' }, '시작하지 못했습니다'),
+    h('div', { class: 'tiny dim mono', style: 'white-space:pre-wrap;max-width:560px' },
+      String((e && (e.stack || e.message)) || e)),
+  ));
+});

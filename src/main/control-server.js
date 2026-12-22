@@ -50,7 +50,18 @@ function startControlServer(handle) {
     });
   });
 
-  server.on('error', (e) => console.error('[control] ', e.message));
+  server.on('error', (e) => {
+    // Another AutoDev already owns the channel — a second build, or a copy
+    // that outlived its window. Worth saying plainly: the window still works,
+    // but `autodev` from a terminal will be talking to the *other* one, and
+    // silence here makes that look like the CLI is broken.
+    if (e.code === 'EADDRINUSE') {
+      console.error(`[control] ${p} is already in use — another AutoDev owns the CLI channel.`);
+      console.error('[control] this window still works; quit the other instance to hand it over.');
+      return;
+    }
+    console.error('[control] ', e.message);
+  });
   server.listen(p, () => console.log('[control] listening on', p));
   return server;
 }

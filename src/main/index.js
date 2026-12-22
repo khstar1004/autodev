@@ -6,11 +6,11 @@ const {
   nativeImage, screen, shell, nativeTheme, Notification,
 } = require('electron');
 
-const fs = require('fs');
 const { Store } = require('./store');
 const { SessionManager } = require('./manager');
 const { PROFILES, buildCommand } = require('./profiles');
 const { startControlServer } = require('./control-server');
+const { isInstalled } = require('./command-paths');
 
 const RENDERER = path.join(__dirname, '..', '..', 'dist', 'index.html');
 
@@ -73,7 +73,7 @@ function createMainWindow() {
 
 function createOverlayWindow() {
   const display = screen.getPrimaryDisplay().workArea;
-  const width = 320;
+  const width = 360;
   const height = 420;
   overlayWindow = new BrowserWindow({
     width,
@@ -274,8 +274,24 @@ const NOTICES = {
   question: { title: '확인이 필요합니다', body: (n) => `${n.name} — 에이전트가 승인을 기다리는 중` },
   limit:    { title: '사용량 한도', body: (n) => `${n.name} — ${n.resumeAt ? `${new Date(n.resumeAt).toLocaleTimeString()}에 자동 재개` : '한도가 풀리면 재개'}` },
   stuck:    { title: '주입이 먹히지 않습니다', body: (n) => `${n.name} — 화면이 반응하지 않아 멈췄습니다` },
+  stalled:  { title: '오래 멈춰 있습니다', body: (n) => `${n.name} — ${Math.round(n.silentMs / 60000)}분째 화면 변화가 없습니다` },
   exited:   { title: '에이전트가 종료됨', body: (n) => `${n.name} — 종료 코드 ${n.exitCode}` },
   finished: { title: '반복을 마쳤습니다', body: (n) => `${n.name} — 지정한 횟수를 모두 실행했습니다` },
+  startupGate: { title: '폴더 신뢰를 확인했습니다', body: (n) => `${n.name} — 첫 실행 게이트를 통과했습니다` },
+  contextReset: { title: '컨텍스트를 새로 시작했습니다', body: (n) => `${n.name} — ${n.cycles}사이클 후 초기화, 기록은 .autodev/에 남아 있습니다` },
+  goalReached: { title: '목표를 달성했습니다', body: (n) => `${n.name} — 검증을 통과해 자동주입을 멈췄습니다` },
+  composeFailed: { title: '다음 지시를 만들지 못했습니다', body: (n) => `${n.name} — ${n.error || '작성기가 응답하지 않습니다'}` },
+  budget: { title: '지시 작성 예산을 다 썼습니다', body: (n) => `${n.name} — $${(n.spentUsd || 0).toFixed(2)} / $${n.budgetUsd} 를 쓰고 멈췄습니다` },
+  // The run went backwards. Left to the status line this is discovered hours
+  // later with three more cycles stacked on top of it.
+  regressed: {
+    title: '멀쩡하던 검증이 깨졌습니다',
+    body: (n) => `${n.name} — 방금 지시가 검증을 깨뜨렸습니다${n.sha ? ' · ⋯ → 사이클 되돌리기로 복원할 수 있습니다' : ''}`,
+  },
+  tampering: {
+    title: '테스트를 약화시키고 있습니다',
+    body: (n) => `${n.name} — ${n.detail || '단언이 지워졌습니다'}. 이렇게 통과한 검증은 통과가 아닙니다`,
+  },
 };
 
 function notify(n) {
@@ -293,29 +309,6 @@ function notify(n) {
     broadcast('session:select', n.id);
   });
   note.show();
-}
-
-/**
- * Is `name` runnable from PATH? Used to grey out agents the user has not
- * installed instead of letting them start a session that dies instantly.
- */
-function isInstalled(name) {
-  if (!name) return false;
-  const exts = process.platform === 'win32'
-    ? (process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';')
-    : [''];
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      try {
-        fs.accessSync(path.join(dir, name + ext.toLowerCase()), fs.constants.F_OK);
-        return true;
-      } catch {
-        // Not in this directory with this extension; keep looking.
-      }
-    }
-  }
-  return false;
 }
 
 /** Shared by IPC and the CLI control socket so both speak one vocabulary. */
@@ -341,6 +334,10 @@ async function command(msg) {
         prompts: msg.prompts,
         autopilot: msg.autopilot,
         remaining: msg.times,
+        mode: msg.mode,
+        goal: msg.goal,
+        verifyCommand: msg.verifyCommand,
+        intervalMs: msg.intervalMs,
       });
       showMain();
       return s.snapshot();
@@ -349,6 +346,8 @@ async function command(msg) {
       return manager.update(msg.id, msg.patch || {});
     case 'remove':
       return manager.remove(msg.id);
+    case 'restore':
+      return manager.restoreCheckpoint(msg.id, msg.sha);
     case 'restart':
       return manager.restart(msg.id);
     case 'inject': {
@@ -357,6 +356,13 @@ async function command(msg) {
       s.inject(msg.text);
       return s.snapshot();
     }
+    case 'stop': {
+      const snap = manager.stop(msg.id);
+      if (!snap) throw new Error(`no session ${msg.id}`);
+      return snap;
+    }
+    case 'stopAll':
+      return manager.list().map((snap) => manager.stop(snap.id)).filter(Boolean);
     case 'write': {
       const s = manager.get(msg.id);
       if (!s) throw new Error(`no session ${msg.id}`);
@@ -423,6 +429,10 @@ async function command(msg) {
     case 'openFolder':
       shell.openPath(msg.cwd);
       return true;
+    case 'select':
+      showMain();
+      broadcast('session:select', msg.id);
+      return true;
     case 'openSheet':
       showMain();
       broadcast('sheet:open', msg.cwd || '');
@@ -449,8 +459,15 @@ async function command(msg) {
      */
     case 'quickStart': {
       const cwd = msg.cwd;
+      // Several sessions can share a folder — different prompts against the
+      // same repository is a normal way to work. Focusing the existing one is
+      // the default because it is usually what a bare `autodev` means; asking
+      // for another is explicit.
       const live = manager.list().find((s) => s.cwd === cwd);
-      if (live) { showMain(); return { action: 'focused', id: live.id, name: live.name }; }
+      if (live && !msg.additional) {
+        showMain();
+        return { action: 'focused', id: live.id, name: live.name, siblings: manager.list().filter((x) => x.cwd === cwd).length };
+      }
 
       const remembered = (store.get('history') || []).find((r) => r.cwd === cwd);
       if (!remembered && !msg.command) {
@@ -464,6 +481,10 @@ async function command(msg) {
         command: msg.command || remembered.command,
         profileId: msg.profileId || remembered.profileId,
         prompts: msg.prompts || remembered.prompts,
+        mode: msg.mode || (remembered && remembered.mode),
+        goal: msg.goal || (remembered && remembered.goal),
+        verifyCommand: msg.verifyCommand || (remembered && remembered.verifyCommand),
+        intervalMs: msg.intervalMs != null ? msg.intervalMs : (remembered && remembered.intervalMs),
         autopilot: true,
       });
       toggleLauncher(false);

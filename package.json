@@ -10,8 +10,10 @@
     "build": "node scripts/build.mjs",
     "dev": "node scripts/build.mjs --watch",
     "start": "npm run build && electron .",
-    "test": "node --test \"test/*.test.js\" && node test/integration.js",
-    "dist": "npm run build && node scripts/dist.mjs"
+    "test": "node --test \"test/*.test.js\" && node test/integration.js && node test/goal-mode.js && node test/continuation.js && node test/delivery.js && node test/compose-failure.js && node test/stop.js",
+    "dist": "npm run build && node scripts/dist.mjs",
+    "probe": "node tools/detector-probe.js",
+    "e2e": "node tools/e2e-smoke.js"
   },
   "license": "MIT",
   "private": true,
